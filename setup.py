@@ -4,7 +4,7 @@ setup(
     name='cbpi4-HeatStep',
     version='1.0.0',
     description='CBPi4 plugin for simple kettle heating step',
-    author='Sammy Brewery',
+    author='zzorrro',
     author_email='your.email@example.com',
     url='https://github.com/zzorrro/cbpi4-HeatStep',
     license='MIT',
