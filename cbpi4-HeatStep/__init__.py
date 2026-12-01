@@ -72,26 +72,35 @@ class HeatStep(CBPiStep):
         await self.push_update()
 
     async def _safety_shutdown(self, seconds: int):
-        """Усиленная задача безопасности с двойной защитой"""
+        """Задача безопасности: каждый уровень защиты в своём try, чтобы сбой одного не отменял остальные"""
         try:
             await asyncio.sleep(seconds)
-            
-            # Уровень 0: Получаем актуальный объект котла
+
             kettle = self.get_kettle(self.kettle_id)
             if not kettle:
                 logger.error(f"SAFETY TIMER: Kettle {self.kettle_id} NOT FOUND!")
                 return
 
-            # Уровень 1: Останавливаем логику котла
-            if kettle.instance and kettle.instance.state:
-                await kettle.instance.stop()
+            # Уровень 1: останавливаем логику котла через контроллер (он же обновляет панель KettleControl)
+            try:
+                await self.cbpi.kettle.stop(kettle.id)
                 logger.warning(f"SAFETY TIMER: Kettle logic stopped for {self.kettle_id}")
+            except Exception as e:
+                logger.error(f"SAFETY TIMER: Failed to stop kettle logic {self.kettle_id}: {e}", exc_info=True)
 
-            # Уровень 2: Прямое выключение актора (ДВОЙНАЯ ЗАЩИТА)
-            if kettle.heater:
-                # Используем встроенный метод шага - это правильно и надежно!
-                await self.actor_off(kettle.heater)
-                logger.warning(f"SAFETY TIMER: Heater actor '{kettle.heater}' forced OFF directly")
+            # Уровень 2: прямое выключение нагревателя (независимо от результата уровня 1)
+            try:
+                if kettle.heater:
+                    await self.actor_off(kettle.heater)
+                    logger.warning(f"SAFETY TIMER: Heater actor '{kettle.heater}' forced OFF directly")
+            except Exception as e:
+                logger.error(f"SAFETY TIMER: Failed to switch off heater {kettle.heater}: {e}", exc_info=True)
+
+            # Уровень 3: принудительно обновляем панель котлов в интерфейсе
+            try:
+                await self.cbpi.kettle.push_udpate()
+            except Exception as e:
+                logger.error(f"SAFETY TIMER: Failed to push kettle update: {e}", exc_info=True)
 
             self.cbpi.notify('SAFETY SYSTEM', f'TIMEOUT REACHED: Kettle {self.kettle_id} FORCED STOP!', NotificationType.WARNING)
             logger.warning(f"SAFETY TIMER: Execution complete. Kettle {self.kettle_id} should be OFF.")
@@ -142,7 +151,8 @@ class HeatStep(CBPiStep):
                         return await response.text()
             
             elif self.kettle.instance is not None and self.kettle.instance.state == True and (auto_state is False):
-                await self.kettle.instance.stop()
+                # Через контроллер: он останавливает логику и обновляет панель KettleControl
+                await self.cbpi.kettle.stop(self.kettle.id)
                 await self.push_update()
                 
         except Exception as e:
@@ -150,3 +160,4 @@ class HeatStep(CBPiStep):
 
 def setup(cbpi):
     cbpi.plugin.register("HeatStep", HeatStep)
+    logger.info("HeatStep plugin loaded")
