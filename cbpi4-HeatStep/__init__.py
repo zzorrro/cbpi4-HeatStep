@@ -1,4 +1,5 @@
 import asyncio
+import time
 import aiohttp
 import logging
 from cbpi.api import *
@@ -8,20 +9,84 @@ from cbpi.api.dataclasses import NotificationType
 
 logger = logging.getLogger(__name__)
 
-# Глобальный словарь для хранения задач безопасности (по одному на котёл)
-_safety_tasks = {}
+WATCH_INTERVAL = 5  # секунд между проверками сторожевого цикла
 
-def _make_cleanup(kettle_id, task):
-    def cleanup(_):
-        if _safety_tasks.get(kettle_id) is task:
-            _safety_tasks.pop(kettle_id, None)
-            logger.warning(f"HeatStep: Safety task for kettle {kettle_id} removed from registry")
-    return cleanup
+# Котлы под наблюдением: kettle_id -> {"timeout": секунды (0 = выкл), "since": время старта нагрева или None}
+_watch = {}
+_watchdog_task = None
+
+
+async def _force_kettle_off(cbpi, kettle_id):
+    """Остановить логику котла, выключить нагреватель и обновить панель. Каждый уровень в своём try."""
+    kettle = cbpi.kettle.find_by_id(kettle_id)
+    if not kettle:
+        logger.error(f"HeatStep: Kettle {kettle_id} NOT FOUND for force off")
+        return
+
+    try:
+        await cbpi.kettle.stop(kettle.id)
+        logger.warning(f"HeatStep: Kettle logic stopped for {kettle_id}")
+    except Exception as e:
+        logger.error(f"HeatStep: Failed to stop kettle logic {kettle_id}: {e}", exc_info=True)
+
+    try:
+        if kettle.heater:
+            await cbpi.actor.off(kettle.heater)
+            logger.warning(f"HeatStep: Heater actor '{kettle.heater}' forced OFF directly")
+    except Exception as e:
+        logger.error(f"HeatStep: Failed to switch off heater {kettle.heater}: {e}", exc_info=True)
+
+    try:
+        await cbpi.kettle.push_udpate()
+    except Exception as e:
+        logger.error(f"HeatStep: Failed to push kettle update: {e}", exc_info=True)
+
+
+async def _watchdog_loop(cbpi):
+    """Следит за котлами из _watch: таймер идёт только пока логика котла включена."""
+    logger.warning("SAFETY WATCHDOG: started")
+    while True:
+        try:
+            await asyncio.sleep(WATCH_INTERVAL)
+            now = time.monotonic()
+            for kettle_id, info in list(_watch.items()):
+                kettle = cbpi.kettle.find_by_id(kettle_id)
+                running = bool(kettle and kettle.instance and kettle.instance.state)
+
+                if not running:
+                    if info["since"] is not None:
+                        logger.warning(f"SAFETY WATCHDOG: kettle {kettle_id} is OFF, timer reset")
+                        info["since"] = None
+                    continue
+
+                if info["since"] is None:
+                    info["since"] = now
+                    logger.warning(f"SAFETY WATCHDOG: heating started on kettle {kettle_id}, timeout {int(info['timeout'] // 60)} min")
+                    continue
+
+                if info["timeout"] > 0 and now - info["since"] >= info["timeout"]:
+                    logger.warning(f"SAFETY WATCHDOG: timeout reached for kettle {kettle_id}")
+                    info["since"] = None
+                    await _force_kettle_off(cbpi, kettle_id)
+                    cbpi.notify('SAFETY SYSTEM', f'TIMEOUT REACHED: Kettle {kettle_id} FORCED STOP!', NotificationType.WARNING)
+
+        except asyncio.CancelledError:
+            logger.warning("SAFETY WATCHDOG: cancelled")
+            raise
+        except Exception as e:
+            logger.error(f"SAFETY WATCHDOG: error: {e}", exc_info=True)
+
+
+def _ensure_watchdog(cbpi):
+    global _watchdog_task
+    if _watchdog_task is None or _watchdog_task.done():
+        _watchdog_task = asyncio.create_task(_watchdog_loop(cbpi))
+
 
 @parameters([
     Property.Kettle(label="Kettle", description="Kettle to control"),
     Property.Number(label="Target Temp", description="Target temperature (°C)", configurable=True),
-    Property.Number(label="Safety Timeout", description="Auto shutoff after N minutes (default 90, 0 = disabled)", configurable=True)
+    Property.Number(label="Safety Timeout", description="Auto shutoff after N minutes of continuous heating (default 90, 0 = disabled)", configurable=True)
 ])
 class HeatStep(CBPiStep):
 
@@ -37,7 +102,6 @@ class HeatStep(CBPiStep):
     async def on_start(self):
         self.port = str(self.cbpi.static_config.get('port', 8000))
         self.step_completed_normally = False
-        self._my_safety_task = None
         
         self.safety_timeout_minutes = int(self.props.get("Safety Timeout", 90))
         logger.warning(f"HeatStep: on_start, safety timeout = {self.safety_timeout_minutes} min")
@@ -52,86 +116,34 @@ class HeatStep(CBPiStep):
         
         if self.kettle is not None:
             self.kettle.target_temp = self.target_temp
+
+            # Регистрируем котёл в сторожевом цикле (таймер пойдёт, когда логика котла включится)
+            info = _watch.get(self.kettle_id)
+            if info is None:
+                _watch[self.kettle_id] = {"timeout": self.safety_timeout_minutes * 60, "since": None}
+            else:
+                info["timeout"] = self.safety_timeout_minutes * 60
+            _ensure_watchdog(self.cbpi)
             
             await self.setAutoMode(True)
             self.cbpi.notify(self.name, f'Heating to {self.target_temp}°C', NotificationType.SUCCESS)
             self.summary = f"Heating to {self.target_temp}°C..."
-            
-            if self.safety_timeout_minutes > 0:
-                old_task = _safety_tasks.get(self.kettle_id)
-                if old_task:
-                    old_task.cancel()
-                    logger.warning(f"HeatStep: previous safety task for kettle {self.kettle_id} cancelled by new start")
-
-                task = asyncio.create_task(self._safety_shutdown(self.safety_timeout_minutes * 60))
-                task.add_done_callback(_make_cleanup(self.kettle_id, task))
-                _safety_tasks[self.kettle_id] = task
-                self._my_safety_task = task
-                
-                logger.warning(f"SAFETY TIMER: Started for {self.safety_timeout_minutes} minutes on kettle {self.kettle_id}")
-            else:
-                logger.warning("SAFETY TIMER: disabled (timeout = 0)")
         else:
             self.cbpi.notify(self.name, 'Error: No kettle selected!', NotificationType.ERROR)
             self.summary = "Error: No kettle selected"
             
         await self.push_update()
 
-    async def _force_off(self, kettle_id):
-        """Остановить логику котла, выключить нагреватель и обновить панель. Каждый уровень в своём try."""
-        kettle = self.get_kettle(kettle_id)
-        if not kettle:
-            logger.error(f"HeatStep: Kettle {kettle_id} NOT FOUND for force off")
-            return
-
-        try:
-            await self.cbpi.kettle.stop(kettle.id)
-            logger.warning(f"HeatStep: Kettle logic stopped for {kettle_id}")
-        except Exception as e:
-            logger.error(f"HeatStep: Failed to stop kettle logic {kettle_id}: {e}", exc_info=True)
-
-        try:
-            if kettle.heater:
-                await self.actor_off(kettle.heater)
-                logger.warning(f"HeatStep: Heater actor '{kettle.heater}' forced OFF directly")
-        except Exception as e:
-            logger.error(f"HeatStep: Failed to switch off heater {kettle.heater}: {e}", exc_info=True)
-
-        try:
-            await self.cbpi.kettle.push_udpate()
-        except Exception as e:
-            logger.error(f"HeatStep: Failed to push kettle update: {e}", exc_info=True)
-
-    async def _safety_shutdown(self, seconds: int):
-        """Задача безопасности: каждый уровень защиты в своём try"""
-        try:
-            await asyncio.sleep(seconds)
-            logger.warning(f"SAFETY TIMER: timeout reached for kettle {self.kettle_id}")
-            await self._force_off(self.kettle_id)
-            self.cbpi.notify('SAFETY SYSTEM', f'TIMEOUT REACHED: Kettle {self.kettle_id} FORCED STOP!', NotificationType.WARNING)
-            logger.warning(f"SAFETY TIMER: Execution complete. Kettle {self.kettle_id} should be OFF.")
-                
-        except asyncio.CancelledError:
-            logger.warning(f"SAFETY TIMER: Task for kettle {self.kettle_id} was cancelled")
-        except Exception as e:
-            logger.error(f"SAFETY TIMER: Critical error for kettle {self.kettle_id}: {e}", exc_info=True)
-
     async def on_stop(self):
         await self.timer.stop()
         self.summary = ""
-        
-        # Отменяем ТОЛЬКО собственную safety-задачу и только при ручной остановке
-        my_task = getattr(self, "_my_safety_task", None)
-        if my_task is not None and not self.step_completed_normally:
-            my_task.cancel()
-            logger.warning("HeatStep: own safety task cancelled due to MANUAL stop")
 
-        # Выключаем AutoMode ТОЛЬКО при ручной остановке
+        # Выключаем AutoMode ТОЛЬКО при ручной остановке (сторожевой цикл сам сбросит таймер)
         if self.kettle is not None and not self.step_completed_normally:
             await self.setAutoMode(False)
             logger.warning("HeatStep: AutoMode forced OFF (manual stop)")
         elif self.step_completed_normally:
-            logger.warning("HeatStep: Step finished normally. AutoMode and Safety Timer left ON.")
+            logger.warning("HeatStep: Step finished normally. AutoMode left ON, watchdog keeps control.")
             
         await self.push_update()
 
@@ -141,12 +153,7 @@ class HeatStep(CBPiStep):
         kettle_id = getattr(self, "kettle_id", None)
         logger.warning(f"HeatStep: reset() called, kettle = {kettle_id}")
         if kettle_id:
-            task = _safety_tasks.get(kettle_id)
-            if task:
-                task.cancel()
-                logger.warning(f"HeatStep: safety task for kettle {kettle_id} cancelled by reset")
-            # Защиту сняли - значит нагрев нельзя оставлять включённым
-            await self._force_off(kettle_id)
+            await _force_kettle_off(self.cbpi, kettle_id)
 
     async def run(self):
         while self.running == True:
@@ -170,6 +177,7 @@ class HeatStep(CBPiStep):
                 
         except Exception as e:
             logging.error(f"Failed to switch KettleLogic {self.kettle.id}: {e}")
+
 
 def setup(cbpi):
     cbpi.plugin.register("HeatStep", HeatStep)
