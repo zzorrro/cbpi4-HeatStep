@@ -8,14 +8,14 @@ from cbpi.api.dataclasses import NotificationType
 
 logger = logging.getLogger(__name__)
 
-# Глобальный словарь для хранения задач безопасности
+# Глобальный словарь для хранения задач безопасности (по одному на котёл)
 _safety_tasks = {}
 
 def _make_cleanup(kettle_id, task):
     def cleanup(_):
         if _safety_tasks.get(kettle_id) is task:
             _safety_tasks.pop(kettle_id, None)
-            logger.info(f"HeatStep: Safety task for kettle {kettle_id} removed from registry")
+            logger.warning(f"HeatStep: Safety task for kettle {kettle_id} removed from registry")
     return cleanup
 
 @parameters([
@@ -37,8 +37,10 @@ class HeatStep(CBPiStep):
     async def on_start(self):
         self.port = str(self.cbpi.static_config.get('port', 8000))
         self.step_completed_normally = False
+        self._my_safety_task = None
         
         self.safety_timeout_minutes = int(self.props.get("Safety Timeout", 90))
+        logger.warning(f"HeatStep: on_start, safety timeout = {self.safety_timeout_minutes} min")
         
         if self.timer is None:
             self.timer = Timer(1, on_update=self.on_timer_update, on_done=self.on_timer_done)
@@ -59,54 +61,58 @@ class HeatStep(CBPiStep):
                 old_task = _safety_tasks.get(self.kettle_id)
                 if old_task:
                     old_task.cancel()
+                    logger.warning(f"HeatStep: previous safety task for kettle {self.kettle_id} cancelled by new start")
 
                 task = asyncio.create_task(self._safety_shutdown(self.safety_timeout_minutes * 60))
                 task.add_done_callback(_make_cleanup(self.kettle_id, task))
                 _safety_tasks[self.kettle_id] = task
+                self._my_safety_task = task
                 
-                logger.info(f"SAFETY TIMER: Started for {self.safety_timeout_minutes} minutes on kettle {self.kettle_id}")
+                logger.warning(f"SAFETY TIMER: Started for {self.safety_timeout_minutes} minutes on kettle {self.kettle_id}")
+            else:
+                logger.warning("SAFETY TIMER: disabled (timeout = 0)")
         else:
             self.cbpi.notify(self.name, 'Error: No kettle selected!', NotificationType.ERROR)
             self.summary = "Error: No kettle selected"
             
         await self.push_update()
 
+    async def _force_off(self, kettle_id):
+        """Остановить логику котла, выключить нагреватель и обновить панель. Каждый уровень в своём try."""
+        kettle = self.get_kettle(kettle_id)
+        if not kettle:
+            logger.error(f"HeatStep: Kettle {kettle_id} NOT FOUND for force off")
+            return
+
+        try:
+            await self.cbpi.kettle.stop(kettle.id)
+            logger.warning(f"HeatStep: Kettle logic stopped for {kettle_id}")
+        except Exception as e:
+            logger.error(f"HeatStep: Failed to stop kettle logic {kettle_id}: {e}", exc_info=True)
+
+        try:
+            if kettle.heater:
+                await self.actor_off(kettle.heater)
+                logger.warning(f"HeatStep: Heater actor '{kettle.heater}' forced OFF directly")
+        except Exception as e:
+            logger.error(f"HeatStep: Failed to switch off heater {kettle.heater}: {e}", exc_info=True)
+
+        try:
+            await self.cbpi.kettle.push_udpate()
+        except Exception as e:
+            logger.error(f"HeatStep: Failed to push kettle update: {e}", exc_info=True)
+
     async def _safety_shutdown(self, seconds: int):
-        """Задача безопасности: каждый уровень защиты в своём try, чтобы сбой одного не отменял остальные"""
+        """Задача безопасности: каждый уровень защиты в своём try"""
         try:
             await asyncio.sleep(seconds)
-
-            kettle = self.get_kettle(self.kettle_id)
-            if not kettle:
-                logger.error(f"SAFETY TIMER: Kettle {self.kettle_id} NOT FOUND!")
-                return
-
-            # Уровень 1: останавливаем логику котла через контроллер (он же обновляет панель KettleControl)
-            try:
-                await self.cbpi.kettle.stop(kettle.id)
-                logger.warning(f"SAFETY TIMER: Kettle logic stopped for {self.kettle_id}")
-            except Exception as e:
-                logger.error(f"SAFETY TIMER: Failed to stop kettle logic {self.kettle_id}: {e}", exc_info=True)
-
-            # Уровень 2: прямое выключение нагревателя (независимо от результата уровня 1)
-            try:
-                if kettle.heater:
-                    await self.actor_off(kettle.heater)
-                    logger.warning(f"SAFETY TIMER: Heater actor '{kettle.heater}' forced OFF directly")
-            except Exception as e:
-                logger.error(f"SAFETY TIMER: Failed to switch off heater {kettle.heater}: {e}", exc_info=True)
-
-            # Уровень 3: принудительно обновляем панель котлов в интерфейсе
-            try:
-                await self.cbpi.kettle.push_udpate()
-            except Exception as e:
-                logger.error(f"SAFETY TIMER: Failed to push kettle update: {e}", exc_info=True)
-
+            logger.warning(f"SAFETY TIMER: timeout reached for kettle {self.kettle_id}")
+            await self._force_off(self.kettle_id)
             self.cbpi.notify('SAFETY SYSTEM', f'TIMEOUT REACHED: Kettle {self.kettle_id} FORCED STOP!', NotificationType.WARNING)
             logger.warning(f"SAFETY TIMER: Execution complete. Kettle {self.kettle_id} should be OFF.")
                 
         except asyncio.CancelledError:
-            logger.info(f"SAFETY TIMER: Task for kettle {self.kettle_id} was cancelled")
+            logger.warning(f"SAFETY TIMER: Task for kettle {self.kettle_id} was cancelled")
         except Exception as e:
             logger.error(f"SAFETY TIMER: Critical error for kettle {self.kettle_id}: {e}", exc_info=True)
 
@@ -114,25 +120,33 @@ class HeatStep(CBPiStep):
         await self.timer.stop()
         self.summary = ""
         
-        # Отменяем safety-задачу ТОЛЬКО при ручной остановке
-        if self.kettle_id and not self.step_completed_normally and self.kettle_id in _safety_tasks:
-            _safety_tasks[self.kettle_id].cancel()
-            logger.info("HeatStep: Safety task cancelled due to MANUAL stop")
+        # Отменяем ТОЛЬКО собственную safety-задачу и только при ручной остановке
+        my_task = getattr(self, "_my_safety_task", None)
+        if my_task is not None and not self.step_completed_normally:
+            my_task.cancel()
+            logger.warning("HeatStep: own safety task cancelled due to MANUAL stop")
 
         # Выключаем AutoMode ТОЛЬКО при ручной остановке
         if self.kettle is not None and not self.step_completed_normally:
             await self.setAutoMode(False)
-            logger.info("HeatStep: AutoMode forced OFF (manual stop)")
+            logger.warning("HeatStep: AutoMode forced OFF (manual stop)")
         elif self.step_completed_normally:
-            logger.info("HeatStep: Step finished normally. AutoMode and Safety Timer left ON.")
+            logger.warning("HeatStep: Step finished normally. AutoMode and Safety Timer left ON.")
             
         await self.push_update()
 
     async def reset(self):
         self.timer = Timer(1, on_update=self.on_timer_update, on_done=self.on_timer_done)
         self.step_completed_normally = False
-        if self.kettle_id and self.kettle_id in _safety_tasks:
-            _safety_tasks[self.kettle_id].cancel()
+        kettle_id = getattr(self, "kettle_id", None)
+        logger.warning(f"HeatStep: reset() called, kettle = {kettle_id}")
+        if kettle_id:
+            task = _safety_tasks.get(kettle_id)
+            if task:
+                task.cancel()
+                logger.warning(f"HeatStep: safety task for kettle {kettle_id} cancelled by reset")
+            # Защиту сняли - значит нагрев нельзя оставлять включённым
+            await self._force_off(kettle_id)
 
     async def run(self):
         while self.running == True:
@@ -151,7 +165,6 @@ class HeatStep(CBPiStep):
                         return await response.text()
             
             elif self.kettle.instance is not None and self.kettle.instance.state == True and (auto_state is False):
-                # Через контроллер: он останавливает логику и обновляет панель KettleControl
                 await self.cbpi.kettle.stop(self.kettle.id)
                 await self.push_update()
                 
